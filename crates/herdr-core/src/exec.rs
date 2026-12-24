@@ -56,6 +56,28 @@ impl Drop for Slot {
     }
 }
 
+/// A marker on disk and its exec's slot: dropping it removes the marker, then
+/// gives the slot back. On a busy disk that waits, so off the runtime thread.
+struct Marker {
+    file: PathBuf,
+    _slot: Slot,
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+async fn unmark(marker: Marker) {
+    let _ = tokio::task::spawn_blocking(move || drop(marker)).await;
+}
+
+/// Puts an exec's marker on disk.
+fn mark(file: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(file.parent().expect("in execs/")).and_then(|()| std::fs::write(file, b""))
+}
+
 /// Seconds to run, checked before anything starts.
 pub fn timeout(secs: Option<f64>) -> Result<Duration, RpcError> {
     match secs.unwrap_or(DEFAULT_TIMEOUT) {
@@ -144,7 +166,7 @@ pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<Exe
     };
     let started = Instant::now();
     let cwd = folder(p.cwd.as_deref(), from_afar);
-    let mut tree = spawn(core, argv, cwd, crate::api::labels(&p.env), input.is_some(), || true).await?;
+    let mut tree = spawn(core, argv, cwd, crate::api::labels(&p.env), input.is_some(), || true, mark).await?;
     let child = tree.child();
     let (out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
     let stdin = child.stdin.take();
@@ -242,14 +264,13 @@ async fn feed(stdin: Option<tokio::process::ChildStdin>, input: Vec<u8>, mut end
     }
 }
 
-/// Everything one exec started: its group or job, its token, and its slot
-/// (none once its ending has started).
+/// Everything one exec started: its group or job, its token, and its marker
+/// with its slot (none once its ending has started).
 pub(crate) struct Tree {
     child: Option<tokio::process::Child>,
     group: crate::platform::ExecGroup,
     token: String,
-    file: PathBuf,
-    slot: Option<Slot>,
+    marker: Option<Marker>,
 }
 
 impl Tree {
@@ -260,15 +281,14 @@ impl Tree {
     /// Ends it all, once; the slot goes when that is done. `child`, when
     /// given, is reaped only after that (its group id stays its own).
     fn ender(&mut self, child: Option<tokio::process::Child>) -> Option<impl FnOnce() + Send + 'static> {
-        let slot = self.slot.take()?;
-        let (group, token, file) = (self.group.clone(), self.token.clone(), self.file.clone());
+        let marker = self.marker.take()?;
+        let (group, token) = (self.group.clone(), self.token.clone());
         Some(move || {
             group.end();
             crate::sweep::sweep(&[token]);
             group.kill();
             drop(child);
-            let _ = std::fs::remove_file(file);
-            drop(slot);
+            drop(marker);
         })
     }
 
@@ -297,7 +317,7 @@ pub(crate) async fn streaming(
     cwd: Option<&str>,
     allowed: impl FnOnce() -> bool,
 ) -> Result<Tree, RpcError> {
-    spawn(core, program(argv, line)?, folder(cwd, true), BTreeMap::new(), true, allowed).await
+    spawn(core, program(argv, line)?, folder(cwd, true), BTreeMap::new(), true, allowed, mark).await
 }
 
 async fn spawn(
@@ -307,19 +327,24 @@ async fn spawn(
     extra: BTreeMap<String, String>,
     pipe: bool,
     allowed: impl FnOnce() -> bool,
+    mark: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
 ) -> Result<Tree, RpcError> {
     crate::api::not_stopping(&core.lock())?;
     let base = crate::platform::program_env().await;
-    if !allowed() {
-        return Err(RpcError::new("denied", "stream access lost", ""));
-    }
     let slot = Slot::take()?;
     let token = crate::sweep::token();
-    let dir = tokens_dir(&core.paths.state);
-    let file = dir.join(&token);
-    std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(&file, b""))
-        .map_err(|e| RpcError::internal(format!("cannot note the exec: {e}")))?;
+    let file = tokens_dir(&core.paths.state).join(&token);
+    // A caller that goes away meanwhile drops the result, and the marker with it.
+    let marker = crate::api::blocking(move || {
+        mark(&file).map_err(|e| RpcError::internal(format!("cannot note the exec: {e}")))?;
+        Ok(Marker { file, _slot: slot })
+    })
+    .await?;
+    // Asked here: nothing is awaited between this and the start.
+    if !allowed() {
+        unmark(marker).await;
+        return Err(RpcError::new("denied", "stream access lost", ""));
+    }
     let mut cmd = tokio::process::Command::new(&argv[0]);
     #[cfg(windows)]
     if crate::platform::is_shell_line(&argv) {
@@ -341,7 +366,7 @@ async fn spawn(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let _ = std::fs::remove_file(&file);
+            unmark(marker).await;
             let what = if std::path::Path::new(&cwd).is_dir() { argv[0].clone() } else { format!("folder {cwd}") };
             return Err(RpcError::new("spawn_failed", format!("cannot start {what}: {e}"), ""));
         }
@@ -352,10 +377,104 @@ async fn spawn(
         Err(e) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let _ = std::fs::remove_file(&file);
+            unmark(marker).await;
             return Err(RpcError::new("spawn_failed", format!("cannot contain {}: {e}", argv[0]), ""));
         }
     };
 
-    Ok(Tree { child: Some(child), group, token, file, slot: Some(slot) })
+    Ok(Tree { child: Some(child), group, token, marker: Some(marker) })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::runtime::tests::test_core;
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    type Signal = oneshot::Receiver<()>;
+
+    /// `mark` on a disk that stalls until released: the write, then when it
+    /// began, its release and when the marker is there.
+    fn stalled() -> (impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static, Signal, mpsc::Sender<()>, Signal) {
+        let (writing, started) = oneshot::channel();
+        let (release, blocked) = mpsc::channel();
+        let (written, done) = oneshot::channel();
+        let write = move |file: &Path| {
+            writing.send(()).unwrap();
+            blocked
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| std::io::Error::other("nothing else ran while the marker write was stalled"))?;
+            mark(file)?;
+            let _ = written.send(());
+            Ok(())
+        };
+        (write, started, release, done)
+    }
+
+    async fn start_true(
+        core: &Arc<Core>,
+        allowed: impl FnOnce() -> bool,
+        write: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Tree, RpcError> {
+        spawn(core, vec!["true".into()], "/".into(), BTreeMap::new(), false, allowed, write).await
+    }
+
+    #[tokio::test]
+    async fn a_stalled_marker_write_holds_up_only_its_own_exec() {
+        let (core, root) = test_core();
+        let (write, started, release, _) = stalled();
+        // Its program succeeds only if its marker is there when it starts.
+        let script = format!("test -f '{}'/$HC_SCOPE", tokens_dir(&core.paths.state).display());
+        let argv = vec!["sh".into(), "-c".into(), script];
+        let exec = spawn(&core, argv, "/".into(), BTreeMap::new(), false, || true, write);
+        let meanwhile = async {
+            started.await.unwrap();
+            let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, can_wait: true };
+            crate::api::dispatch(&call, "doc.get", serde_json::json!({"name": "x"})).await.unwrap();
+            let _ = release.send(());
+        };
+        let (tree, ()) = tokio::join!(exec, meanwhile);
+        let mut tree = tree.unwrap();
+        assert!(tree.child().wait().await.unwrap().success(), "started without its marker");
+        tree.end().await;
+        assert_eq!(std::fs::read_dir(tokens_dir(&core.paths.state)).unwrap().count(), 0);
+        drop((tree, core));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exec_dropped_or_denied_during_its_marker_write_leaves_no_marker() {
+        let (core, root) = test_core();
+        let left = || std::fs::read_dir(tokens_dir(&core.paths.state)).unwrap().count();
+
+        // Its caller goes away: the write still ends, and takes its marker back.
+        let (write, started, release, written) = stalled();
+        tokio::select! {
+            _ = start_true(&core, || true, write) => panic!("started without its marker"),
+            _ = started => {}
+        }
+        release.send(()).unwrap();
+        written.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while left() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a marker was left behind");
+
+        // Access is lost meanwhile: nothing starts.
+        let (write, started, release, _) = stalled();
+        let access = std::sync::atomic::AtomicBool::new(true);
+        let meanwhile = async {
+            started.await.unwrap();
+            access.store(false, Ordering::SeqCst);
+            release.send(()).unwrap();
+        };
+        let (denied, ()) = tokio::join!(start_true(&core, || access.load(Ordering::SeqCst), write), meanwhile);
+        assert_eq!(denied.err().expect("not started").kind, "denied");
+        assert_eq!(left(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
