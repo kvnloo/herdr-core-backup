@@ -726,6 +726,28 @@ fn a_terminal_cannot_attach_to_itself() {
 }
 
 #[test]
+fn a_terminal_cannot_attach_to_one_that_shows_it() {
+    // c shows b shows a: a showing either would send the same output round forever.
+    let s = Session::new();
+    let bin = s.bin.display().to_string();
+    let attached_to = |t: &str| run(&s, &["sh", "-c", &format!("{bin} attach {t}; sleep 100")]);
+    let a = run(&s, &["sh", "-c", "echo from-a; sleep 100"]);
+    let b = attached_to(&a);
+    let c = attached_to(&b);
+    wait_until("the chain", || text(&s, &c).contains("from-a"));
+
+    let mut conn = Framed::open(&s);
+    let mut attach =
+        |t: &str| conn.call("terminal.attach", json!({"terminal": t, "caller": a, "cols": 80, "rows": 24}));
+    for t in [&b, &c] {
+        let reply = attach(t);
+        assert_eq!(reply["error"]["data"]["kind"], "refused", "{t}: {reply}");
+    }
+    s.json(&["kill", &b]);
+    wait_until("c no longer shows a", || attach(&c)["result"]["channel"].is_u64());
+}
+
+#[test]
 fn a_late_reply_from_the_viewers_terminal_never_reaches_the_program() {
     let s = Session::new();
     let got = s.root.join("got");
